@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
-import { LogOut, RefreshCw } from 'lucide-react';
+import { LogOut, RefreshCw, Undo2, X } from 'lucide-react';
 import {
   clearAccessToken,
   googleSignIn,
@@ -19,21 +19,28 @@ import {
   GoogleTask,
   GoogleTaskList,
   PendingGoogleTaskMutation,
+  ScheduleHistoryEntry,
   TimeBlock,
+  ToastNotification,
 } from './types/planner';
 import {
   END_HOUR,
   START_HOUR,
+  formatReadableDate,
   getTodayDateKey,
   loadScheduleForDate,
   saveScheduleForDate,
   shiftDateKey,
 } from './utils/timeUtils';
+import { buildListColorMap } from './utils/listColors';
 import { SignedOutLanding } from './components/SignedOutLanding';
 import { TaskSidebar } from './components/TaskSidebar';
 import { HourlySchedule } from './components/HourlySchedule';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { TaskFormModal } from './components/TaskFormModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
+
+const MAX_HISTORY = 40;
 
 export default function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
@@ -53,8 +60,14 @@ export default function App() {
   // Daily Schedule State
   const [dateKey, setDateKey] = useState<string>(() => getTodayDateKey());
   const [blocks, setBlocks] = useState<TimeBlock[]>([]);
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
 
-  // Modal & Mutation Confirmation State
+  // Schedule Undo / Redo & Toast State
+  const [undoStack, setUndoStack] = useState<ScheduleHistoryEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<ScheduleHistoryEntry[]>([]);
+  const [toast, setToast] = useState<ToastNotification | null>(null);
+
+  // Modals & Mutation Confirmation State
   const [taskModalState, setTaskModalState] = useState<{
     isOpen: boolean;
     mode: 'create' | 'edit';
@@ -66,10 +79,13 @@ export default function App() {
     editingTask: null,
   });
 
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [pendingMutation, setPendingMutation] =
     useState<PendingGoogleTaskMutation | null>(null);
   const [isMutating, setIsMutating] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Auth listener
   useEffect(() => {
@@ -133,6 +149,7 @@ export default function App() {
 
   // Load day's schedule blocks from localStorage when user or date changes
   useEffect(() => {
+    setSelectedBlockId(null);
     if (!user?.uid) {
       setBlocks([]);
       return;
@@ -140,7 +157,65 @@ export default function App() {
     setBlocks(loadScheduleForDate(user.uid, dateKey));
   }, [user?.uid, dateKey]);
 
-  const updateBlocks = useCallback(
+  // Auto-dismiss toast after 5 seconds
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const showToast = useCallback((message: string, canUndo = false) => {
+    setToast({ id: Date.now(), message, canUndo });
+  }, []);
+
+  const commitScheduleEntry = useCallback(
+    (entry: ScheduleHistoryEntry, notifyMessage?: string) => {
+      if (!user?.uid) return;
+      for (const [key, dayBlocks] of Object.entries(entry.after)) {
+        saveScheduleForDate(user.uid, key, dayBlocks);
+        if (key === dateKey) {
+          setBlocks(dayBlocks);
+        }
+      }
+      setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), entry]);
+      setRedoStack([]);
+      if (notifyMessage) {
+        showToast(notifyMessage, true);
+      }
+    },
+    [user?.uid, dateKey, showToast]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (!user?.uid || undoStack.length === 0) return;
+    const entry = undoStack[undoStack.length - 1];
+    for (const [key, dayBlocks] of Object.entries(entry.before)) {
+      saveScheduleForDate(user.uid, key, dayBlocks);
+      if (key === dateKey) {
+        setBlocks(dayBlocks);
+      }
+    }
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev, entry]);
+    showToast(`Undid: ${entry.label}`, false);
+  }, [user?.uid, undoStack, dateKey, showToast]);
+
+  const handleRedo = useCallback(() => {
+    if (!user?.uid || redoStack.length === 0) return;
+    const entry = redoStack[redoStack.length - 1];
+    for (const [key, dayBlocks] of Object.entries(entry.after)) {
+      saveScheduleForDate(user.uid, key, dayBlocks);
+      if (key === dateKey) {
+        setBlocks(dayBlocks);
+      }
+    }
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev, entry]);
+    showToast(`Redid: ${entry.label}`, true);
+  }, [user?.uid, redoStack, dateKey, showToast]);
+
+  // Direct local update without history (used during live drag-resize preview)
+  const updateBlocksDirect = useCallback(
     (updater: (prev: TimeBlock[]) => TimeBlock[]) => {
       setBlocks((prev) => {
         const next = updater(prev);
@@ -151,6 +226,28 @@ export default function App() {
       });
     },
     [user?.uid, dateKey]
+  );
+
+  // History-tracked update for single-day changes
+  const updateCurrentDayWithHistory = useCallback(
+    (
+      label: string,
+      updater: (prev: TimeBlock[]) => TimeBlock[],
+      notifyMessage?: string
+    ) => {
+      const beforeBlocks = blocks;
+      const afterBlocks = updater(beforeBlocks);
+      if (JSON.stringify(beforeBlocks) === JSON.stringify(afterBlocks)) return;
+      commitScheduleEntry(
+        {
+          label,
+          before: { [dateKey]: beforeBlocks },
+          after: { [dateKey]: afterBlocks },
+        },
+        notifyMessage
+      );
+    },
+    [blocks, dateKey, commitScheduleEntry]
   );
 
   const handleLogin = async () => {
@@ -180,11 +277,16 @@ export default function App() {
     setLists([]);
     setTasks([]);
     setBlocks([]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedBlockId(null);
     setNeedsAuth(true);
     setAuthNotice(null);
   };
 
   // Lookup maps
+  const listColorMap = useMemo(() => buildListColorMap(lists), [lists]);
+
   const taskLookup = useMemo(() => {
     const map = new Map<string, GoogleTask>();
     for (const task of tasks) {
@@ -200,7 +302,7 @@ export default function App() {
     );
   }, [tasks, blocks]);
 
-  // Schedule Handlers (local planning state)
+  // Schedule Handlers
   const handleScheduleTaskAt = useCallback(
     (
       taskId: string,
@@ -217,19 +319,19 @@ export default function App() {
         END_HOUR * 60 - clampedStart
       );
 
-      updateBlocks((prev) => [
-        ...prev,
-        {
-          id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          taskId,
-          listId,
-          dateKey,
-          startMinutes: clampedStart,
-          durationMinutes: Math.max(15, clampedDuration),
-        },
-      ]);
+      const newBlock: TimeBlock = {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        taskId,
+        listId,
+        dateKey,
+        startMinutes: clampedStart,
+        durationMinutes: Math.max(15, clampedDuration),
+      };
+
+      updateCurrentDayWithHistory('Schedule task', (prev) => [...prev, newBlock]);
+      setSelectedBlockId(newBlock.id);
     },
-    [dateKey, updateBlocks]
+    [dateKey, updateCurrentDayWithHistory]
   );
 
   const handleQuickScheduleTask = useCallback(
@@ -265,7 +367,7 @@ export default function App() {
 
   const handleMoveBlock = useCallback(
     (blockId: string, nextStartMinutes: number) => {
-      updateBlocks((prev) =>
+      updateCurrentDayWithHistory('Move block', (prev) =>
         prev.map((b) => {
           if (b.id !== blockId) return b;
           const clampedStart = Math.max(
@@ -276,12 +378,12 @@ export default function App() {
         })
       );
     },
-    [updateBlocks]
+    [updateCurrentDayWithHistory]
   );
 
   const handleResizeBlock = useCallback(
     (blockId: string, nextDurationMinutes: number) => {
-      updateBlocks((prev) =>
+      updateCurrentDayWithHistory('Resize block', (prev) =>
         prev.map((b) => {
           if (b.id !== blockId) return b;
           const maxDur = END_HOUR * 60 - b.startMinutes;
@@ -292,24 +394,249 @@ export default function App() {
         })
       );
     },
-    [updateBlocks]
+    [updateCurrentDayWithHistory]
+  );
+
+  const handleResizeBlockPreview = useCallback(
+    (blockId: string, nextDurationMinutes: number) => {
+      updateBlocksDirect((prev) =>
+        prev.map((b) => {
+          if (b.id !== blockId) return b;
+          const maxDur = END_HOUR * 60 - b.startMinutes;
+          return {
+            ...b,
+            durationMinutes: Math.max(15, Math.min(maxDur, nextDurationMinutes)),
+          };
+        })
+      );
+    },
+    [updateBlocksDirect]
+  );
+
+  const handleResizeBlockCommit = useCallback(
+    (blockId: string, initialDuration: number, finalDuration: number) => {
+      if (initialDuration === finalDuration) return;
+      const beforeBlocks = blocks.map((b) =>
+        b.id === blockId ? { ...b, durationMinutes: initialDuration } : b
+      );
+      const afterBlocks = blocks.map((b) =>
+        b.id === blockId ? { ...b, durationMinutes: finalDuration } : b
+      );
+      commitScheduleEntry({
+        label: 'Resize block',
+        before: { [dateKey]: beforeBlocks },
+        after: { [dateKey]: afterBlocks },
+      });
+    },
+    [blocks, dateKey, commitScheduleEntry]
   );
 
   const handleRemoveBlock = useCallback(
     (blockId: string) => {
-      updateBlocks((prev) => prev.filter((b) => b.id !== blockId));
+      if (selectedBlockId === blockId) {
+        setSelectedBlockId(null);
+      }
+      updateCurrentDayWithHistory(
+        'Unschedule block',
+        (prev) => prev.filter((b) => b.id !== blockId),
+        'Removed block from schedule'
+      );
     },
-    [updateBlocks]
+    [selectedBlockId, updateCurrentDayWithHistory]
   );
 
   const handleClearCompletedBlocks = useCallback(() => {
-    updateBlocks((prev) =>
-      prev.filter((b) => {
-        const task = taskLookup.get(`${b.listId}:${b.taskId}`);
-        return task?.status !== 'completed';
-      })
+    setSelectedBlockId(null);
+    updateCurrentDayWithHistory(
+      'Clear completed blocks',
+      (prev) =>
+        prev.filter((b) => {
+          const task = taskLookup.get(`${b.listId}:${b.taskId}`);
+          return task?.status !== 'completed';
+        }),
+      'Cleared completed blocks from schedule'
     );
-  }, [taskLookup, updateBlocks]);
+  }, [taskLookup, updateCurrentDayWithHistory]);
+
+  const handleRolloverUnfinished = useCallback(() => {
+    if (!user?.uid) return;
+    const unfinished = blocks.filter((b) => {
+      const task = taskLookup.get(`${b.listId}:${b.taskId}`);
+      return task?.status !== 'completed';
+    });
+    if (unfinished.length === 0) return;
+
+    const nextDateKey = shiftDateKey(dateKey, 1);
+    const nextDayExisting = loadScheduleForDate(user.uid, nextDateKey);
+    const remainingCurrentDay = blocks.filter((b) => {
+      const task = taskLookup.get(`${b.listId}:${b.taskId}`);
+      return task?.status === 'completed';
+    });
+
+    // Place rolled-over blocks on next day without duplicating identical slots
+    const rolledBlocks: TimeBlock[] = unfinished.map((b) => ({
+      ...b,
+      dateKey: nextDateKey,
+    }));
+    const nextDayCombined = [...nextDayExisting, ...rolledBlocks];
+    const nextReadable = formatReadableDate(nextDateKey);
+
+    setSelectedBlockId(null);
+    commitScheduleEntry(
+      {
+        label: `Roll over ${unfinished.length} block${unfinished.length === 1 ? '' : 's'}`,
+        before: {
+          [dateKey]: blocks,
+          [nextDateKey]: nextDayExisting,
+        },
+        after: {
+          [dateKey]: remainingCurrentDay,
+          [nextDateKey]: nextDayCombined,
+        },
+      },
+      `Moved ${unfinished.length} unfinished block${unfinished.length === 1 ? '' : 's'} to ${nextReadable.weekday}, ${nextReadable.monthDay}`
+    );
+  }, [user?.uid, blocks, taskLookup, dateKey, commitScheduleEntry]);
+
+  // Global Keyboard Shortcuts
+  useEffect(() => {
+    if (needsAuth || isCheckingAuth) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const isModalOpen =
+        taskModalState.isOpen ||
+        pendingMutation !== null ||
+        isShortcutsOpen;
+
+      // Undo / Redo works anytime modals aren't open and not typing in an input
+      const target = e.target as HTMLElement | null;
+      const isTypingTarget =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable;
+
+      if (isModalOpen) return;
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'z') {
+        if (isTypingTarget) return;
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+        return;
+      }
+
+      if (mod && e.key.toLowerCase() === 'y') {
+        if (isTypingTarget) return;
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      if (isTypingTarget) return;
+
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        setIsShortcutsOpen(true);
+        return;
+      }
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (e.key.toLowerCase() === 't' && !mod) {
+        e.preventDefault();
+        setDateKey(getTodayDateKey());
+        return;
+      }
+
+      if (e.key === '[') {
+        e.preventDefault();
+        setDateKey((prev) => shiftDateKey(prev, -1));
+        return;
+      }
+
+      if (e.key === ']') {
+        e.preventDefault();
+        setDateKey((prev) => shiftDateKey(prev, 1));
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'n' && !mod && lists.length > 0) {
+        e.preventDefault();
+        setTaskModalState({
+          isOpen: true,
+          mode: 'create',
+          editingTask: null,
+        });
+        return;
+      }
+
+      // Selected block shortcuts
+      if (selectedBlockId) {
+        const selected = blocks.find((b) => b.id === selectedBlockId);
+        if (!selected) return;
+
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setSelectedBlockId(null);
+          return;
+        }
+
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          handleRemoveBlock(selected.id);
+          return;
+        }
+
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            handleResizeBlock(selected.id, Math.max(15, selected.durationMinutes - 15));
+          } else {
+            handleMoveBlock(selected.id, selected.startMinutes - 30);
+          }
+          return;
+        }
+
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            handleResizeBlock(
+              selected.id,
+              Math.min(END_HOUR * 60 - selected.startMinutes, selected.durationMinutes + 15)
+            );
+          } else {
+            handleMoveBlock(selected.id, selected.startMinutes + 30);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    needsAuth,
+    isCheckingAuth,
+    taskModalState.isOpen,
+    pendingMutation,
+    isShortcutsOpen,
+    lists.length,
+    selectedBlockId,
+    blocks,
+    handleUndo,
+    handleRedo,
+    handleRemoveBlock,
+    handleResizeBlock,
+    handleMoveBlock,
+  ]);
 
   // Execute confirmed Google Tasks API mutation
   const handleConfirmMutation = async () => {
@@ -382,7 +709,7 @@ export default function App() {
         setTasks((prev) =>
           prev.filter((t) => !(t.id === task.id && t.listId === task.listId))
         );
-        updateBlocks((prev) =>
+        updateBlocksDirect((prev) =>
           prev.filter((b) => !(b.taskId === task.id && b.listId === task.listId))
         );
       }
@@ -474,6 +801,13 @@ export default function App() {
             >
               New Task
             </button>
+            <button
+              type="button"
+              onClick={() => setIsShortcutsOpen(true)}
+              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Shortcuts
+            </button>
           </nav>
 
           {/* Zone 3: Single primary account action */}
@@ -500,11 +834,13 @@ export default function App() {
         <TaskSidebar
           lists={lists}
           tasks={tasks}
+          listColorMap={listColorMap}
           selectedListId={selectedListId}
           onSelectListId={setSelectedListId}
           scheduleBlocks={blocks}
           isLoading={isLoadingTasks}
           error={tasksError}
+          searchInputRef={searchInputRef}
           onRetrySync={() => {
             if (token) syncGoogleTasks(token);
           }}
@@ -515,6 +851,17 @@ export default function App() {
               editingTask: null,
             })
           }
+          onQuickAddTask={(title, listId) => {
+            const targetList = lists.find((l) => l.id === listId) || lists[0];
+            if (!targetList) return;
+            setMutationError(null);
+            setPendingMutation({
+              type: 'createTask',
+              listId: targetList.id,
+              listTitle: targetList.title,
+              title,
+            });
+          }}
           onOpenEditTask={(task) =>
             setTaskModalState({
               isOpen: true,
@@ -544,12 +891,23 @@ export default function App() {
           onShiftDate={(delta) => setDateKey((prev) => shiftDateKey(prev, delta))}
           blocks={blocks}
           taskLookup={taskLookup}
+          listColorMap={listColorMap}
           unscheduledActiveTasks={unscheduledActiveTasks}
+          selectedBlockId={selectedBlockId}
+          onSelectBlock={setSelectedBlockId}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onOpenShortcuts={() => setIsShortcutsOpen(true)}
           onScheduleTaskAt={handleScheduleTaskAt}
           onMoveBlock={handleMoveBlock}
           onResizeBlock={handleResizeBlock}
+          onResizeBlockPreview={handleResizeBlockPreview}
+          onResizeBlockCommit={handleResizeBlockCommit}
           onRemoveBlock={handleRemoveBlock}
           onClearCompletedBlocks={handleClearCompletedBlocks}
+          onRolloverUnfinished={handleRolloverUnfinished}
           onRequestToggleTask={(task) => {
             setMutationError(null);
             setPendingMutation({
@@ -569,6 +927,41 @@ export default function App() {
           }
         />
       </main>
+
+      {/* Subtle Bottom-Right Schedule Undo Toast */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-40 flex items-center gap-3 bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-lg shadow-lg"
+        >
+          <span>{toast.message}</span>
+          {toast.canUndo && undoStack.length > 0 && (
+            <button
+              type="button"
+              onClick={handleUndo}
+              className="inline-flex items-center gap-1 text-blue-300 hover:text-blue-200 font-semibold whitespace-nowrap"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span>Undo</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="text-slate-400 hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Keyboard Shortcuts Reference Modal */}
+      <ShortcutsModal
+        isOpen={isShortcutsOpen}
+        onClose={() => setIsShortcutsOpen(false)}
+      />
 
       {/* Task Creation / Editing Form Modal */}
       <TaskFormModal

@@ -1,12 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CalendarArrowUp,
   Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Keyboard,
   Minus,
   Plus,
+  Redo2,
   Trash2,
+  Undo2,
   X,
 } from 'lucide-react';
 import { DragPayload, GoogleTask, TimeBlock } from '../types/planner';
@@ -21,6 +25,11 @@ import {
   formatReadableDate,
   layoutTimeBlocks,
 } from '../utils/timeUtils';
+import {
+  DEFAULT_LIST_COLOR,
+  DURATION_PRESETS,
+  ListColorTheme,
+} from '../utils/listColors';
 
 interface HourlyScheduleProps {
   dateKey: string;
@@ -28,12 +37,23 @@ interface HourlyScheduleProps {
   onShiftDate: (delta: number) => void;
   blocks: TimeBlock[];
   taskLookup: Map<string, GoogleTask>;
+  listColorMap: Map<string, ListColorTheme>;
   unscheduledActiveTasks: GoogleTask[];
+  selectedBlockId: string | null;
+  onSelectBlock: (blockId: string | null) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onOpenShortcuts: () => void;
   onScheduleTaskAt: (taskId: string, listId: string, startMinutes: number, durationMinutes?: number) => void;
   onMoveBlock: (blockId: string, nextStartMinutes: number) => void;
   onResizeBlock: (blockId: string, nextDurationMinutes: number) => void;
+  onResizeBlockPreview: (blockId: string, nextDurationMinutes: number) => void;
+  onResizeBlockCommit: (blockId: string, initialDuration: number, finalDuration: number) => void;
   onRemoveBlock: (blockId: string) => void;
   onClearCompletedBlocks: () => void;
+  onRolloverUnfinished: () => void;
   onRequestToggleTask: (task: GoogleTask) => void;
   onOpenNewTaskAtSlot: (startMinutes: number) => void;
 }
@@ -44,12 +64,23 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
   onShiftDate,
   blocks,
   taskLookup,
+  listColorMap,
   unscheduledActiveTasks,
+  selectedBlockId,
+  onSelectBlock,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
+  onOpenShortcuts,
   onScheduleTaskAt,
   onMoveBlock,
   onResizeBlock,
+  onResizeBlockPreview,
+  onResizeBlockCommit,
   onRemoveBlock,
   onClearCompletedBlocks,
+  onRolloverUnfinished,
   onRequestToggleTask,
   onOpenNewTaskAtSlot,
 }) => {
@@ -89,17 +120,21 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
   const stats = useMemo(() => {
     let totalMinutes = 0;
     let completedCount = 0;
+    let unfinishedCount = 0;
     for (const block of blocks) {
       totalMinutes += block.durationMinutes;
       const task = taskLookup.get(`${block.listId}:${block.taskId}`);
       if (task?.status === 'completed') {
         completedCount += 1;
+      } else {
+        unfinishedCount += 1;
       }
     }
     return {
       totalHoursLabel: formatDuration(totalMinutes),
       blockCount: blocks.length,
       completedCount,
+      unfinishedCount,
     };
   }, [blocks, taskLookup]);
 
@@ -183,21 +218,25 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
     e.preventDefault();
     const startY = e.clientY;
     const initialDuration = block.durationMinutes;
+    let latestDuration = initialDuration;
     const maxAllowed = END_HOUR * 60 - block.startMinutes;
 
     const onPointerMove = (moveEvent: PointerEvent) => {
       const deltaY = moveEvent.clientY - startY;
       const deltaMinutes = Math.round(deltaY / pxPerMinute / 15) * 15;
-      const nextDuration = Math.max(
+      latestDuration = Math.max(
         15,
         Math.min(maxAllowed, initialDuration + deltaMinutes)
       );
-      onResizeBlock(block.id, nextDuration);
+      onResizeBlockPreview(block.id, latestDuration);
     };
 
     const onPointerUp = () => {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      if (latestDuration !== initialDuration) {
+        onResizeBlockCommit(block.id, initialDuration, latestDuration);
+      }
     };
 
     window.addEventListener('pointermove', onPointerMove);
@@ -255,8 +294,8 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
           </div>
         </div>
 
-        {/* Clean Unboxed Tabular Summary & Clear Done Action */}
-        <div className="flex items-center gap-5">
+        {/* Clean Unboxed Tabular Summary & Schedule Actions */}
+        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
           <div className="flex items-center gap-2 text-xs text-slate-600 font-mono tabular-nums">
             <span>{stats.totalHoursLabel} planned</span>
             <span aria-hidden="true" className="text-slate-300">
@@ -273,15 +312,61 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
             </span>
           </div>
 
-          {stats.completedCount > 0 && (
-            <button
-              type="button"
-              onClick={onClearCompletedBlocks}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
-            >
-              Clear Done
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {stats.unfinishedCount > 0 && (
+              <button
+                type="button"
+                onClick={onRolloverUnfinished}
+                title={`Move ${stats.unfinishedCount} unfinished block${stats.unfinishedCount === 1 ? '' : 's'} to the next day`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
+              >
+                <CalendarArrowUp className="w-3.5 h-3.5" />
+                <span>Roll Over ({stats.unfinishedCount})</span>
+              </button>
+            )}
+
+            {stats.completedCount > 0 && (
+              <button
+                type="button"
+                onClick={onClearCompletedBlocks}
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
+              >
+                Clear Done
+              </button>
+            )}
+
+            <div className="flex items-center gap-0.5 pl-1 border-l border-slate-200 ml-0.5">
+              <button
+                type="button"
+                onClick={onUndo}
+                disabled={!canUndo}
+                title="Undo schedule change (Ctrl/⌘ + Z)"
+                aria-label="Undo schedule change"
+                className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:text-slate-300 disabled:hover:bg-transparent transition-colors"
+              >
+                <Undo2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={onRedo}
+                disabled={!canRedo}
+                title="Redo schedule change (Ctrl/⌘ + Shift + Z)"
+                aria-label="Redo schedule change"
+                className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:text-slate-300 disabled:hover:bg-transparent transition-colors"
+              >
+                <Redo2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={onOpenShortcuts}
+                title="Keyboard shortcuts (?)"
+                aria-label="Show keyboard shortcuts"
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+              >
+                <Keyboard className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -330,6 +415,7 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
             className="flex-1 relative"
             onClick={() => {
               if (slotPickerMinutes !== null) setSlotPickerMinutes(null);
+              if (selectedBlockId !== null) onSelectBlock(null);
             }}
           >
             {/* Hour & Half-Hour Drop Target Rows */}
@@ -413,24 +499,33 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
 
                 {unscheduledActiveTasks.length > 0 ? (
                   <div className="max-h-40 overflow-y-auto space-y-1 workspace-scroll">
-                    {unscheduledActiveTasks.slice(0, 8).map((task) => (
-                      <button
-                        key={`${task.listId}:${task.id}`}
-                        type="button"
-                        onClick={() => {
-                          onScheduleTaskAt(task.id, task.listId, slotPickerMinutes, 60);
-                          setSlotPickerMinutes(null);
-                        }}
-                        className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-50 transition-colors flex items-center justify-between gap-2"
-                      >
-                        <span className="text-xs font-medium text-slate-800 truncate">
-                          {task.title}
-                        </span>
-                        <span className="text-[11px] text-slate-400 shrink-0 truncate max-w-[80px]">
-                          {task.listTitle}
-                        </span>
-                      </button>
-                    ))}
+                    {unscheduledActiveTasks.slice(0, 8).map((task) => {
+                      const theme = listColorMap.get(task.listId) || DEFAULT_LIST_COLOR;
+                      return (
+                        <button
+                          key={`${task.listId}:${task.id}`}
+                          type="button"
+                          onClick={() => {
+                            onScheduleTaskAt(task.id, task.listId, slotPickerMinutes, 60);
+                            setSlotPickerMinutes(null);
+                          }}
+                          className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-100 transition-colors flex items-center justify-between gap-2"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <span
+                              aria-hidden="true"
+                              className={`w-2 h-2 rounded-xs shrink-0 ${theme.swatchClass}`}
+                            />
+                            <span className="text-xs font-medium text-slate-800 truncate">
+                              {task.title}
+                            </span>
+                          </span>
+                          <span className="text-[11px] text-slate-400 shrink-0 truncate max-w-[80px]">
+                            {task.listTitle}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="text-xs text-slate-500 py-1">
@@ -468,157 +563,241 @@ export const HourlySchedule: React.FC<HourlyScheduleProps> = ({
             {positionedBlocks.map(({ block, columnIndex, totalColumns }) => {
               const task = taskLookup.get(`${block.listId}:${block.taskId}`);
               const isCompleted = task?.status === 'completed';
+              const isSelected = selectedBlockId === block.id;
+              const theme = listColorMap.get(block.listId) || DEFAULT_LIST_COLOR;
               const topPx = (block.startMinutes - START_HOUR * 60) * pxPerMinute + 2;
               const heightPx = Math.max(26, block.durationMinutes * pxPerMinute - 4);
               const widthPercent = 100 / totalColumns;
               const leftPercent = columnIndex * widthPercent;
               const isCompact = block.durationMinutes <= 30;
+              const popoverTopPx =
+                topPx + heightPx + 42 > totalGridHeight
+                  ? Math.max(4, topPx - 40)
+                  : topPx + heightPx + 4;
 
               return (
-                <div
-                  key={block.id}
-                  draggable
-                  onDragStart={(e) => handleBlockDragStart(e, block)}
-                  onDragEnd={() => {
-                    setHoverSlotMinutes(null);
-                    setHoverDurationMinutes(60);
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    top: `${topPx}px`,
-                    height: `${heightPx}px`,
-                    left: `calc(${leftPercent}% + 6px)`,
-                    width: `calc(${widthPercent}% - 12px)`,
-                  }}
-                  className={`group absolute z-10 rounded-lg border px-3 py-1.5 flex flex-col justify-between transition-shadow cursor-grab active:cursor-grabbing overflow-hidden ${
-                    isCompleted
-                      ? 'bg-slate-50 border-slate-200 text-slate-500'
-                      : 'bg-blue-50/90 border-blue-200 hover:border-blue-400 hover:shadow-xs text-slate-900'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2 min-w-0">
-                    <div className="flex items-start gap-2 min-w-0">
-                      <button
-                        type="button"
-                        disabled={!task}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (task) onRequestToggleTask(task);
-                        }}
-                        aria-label={
-                          task
-                            ? isCompleted
-                              ? `Mark "${task.title}" incomplete`
-                              : `Mark "${task.title}" completed`
-                            : 'Task unavailable'
-                        }
-                        className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
-                          isCompleted
-                            ? 'bg-emerald-600 border-emerald-600 text-white'
-                            : 'bg-white border-blue-400 hover:border-blue-600'
-                        }`}
-                      >
-                        {isCompleted && <Check className="w-3 h-3 stroke-[2.5]" />}
-                      </button>
-
-                      <div className="min-w-0">
-                        <p
-                          className={`text-xs sm:text-sm font-semibold leading-snug truncate ${
-                            isCompleted ? 'line-through text-slate-400' : 'text-slate-900'
+                <React.Fragment key={block.id}>
+                  <div
+                    draggable
+                    onDragStart={(e) => handleBlockDragStart(e, block)}
+                    onDragEnd={() => {
+                      setHoverSlotMinutes(null);
+                      setHoverDurationMinutes(60);
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSlotPickerMinutes(null);
+                      onSelectBlock(isSelected ? null : block.id);
+                    }}
+                    style={{
+                      top: `${topPx}px`,
+                      height: `${heightPx}px`,
+                      left: `calc(${leftPercent}% + 6px)`,
+                      width: `calc(${widthPercent}% - 12px)`,
+                    }}
+                    className={`group absolute rounded-lg border px-3 py-1.5 flex flex-col justify-between transition-shadow cursor-grab active:cursor-grabbing overflow-hidden ${
+                      isSelected ? 'z-20 shadow-sm' : 'z-10'
+                    } ${
+                      isCompleted
+                        ? `bg-slate-50 border-slate-200 text-slate-500 ${
+                            isSelected ? 'ring-2 ring-slate-400/40 border-slate-400' : ''
+                          }`
+                        : `${theme.blockBgClass} ${theme.blockBorderClass} ${theme.blockHoverBorderClass} hover:shadow-xs ${theme.blockTitleClass} ${
+                            isSelected ? theme.selectedRingClass : ''
+                          }`
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 min-w-0">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <button
+                          type="button"
+                          disabled={!task}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (task) onRequestToggleTask(task);
+                          }}
+                          aria-label={
+                            task
+                              ? isCompleted
+                                ? `Mark "${task.title}" incomplete`
+                                : `Mark "${task.title}" completed`
+                              : 'Task unavailable'
+                          }
+                          className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                            isCompleted
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : `bg-white ${theme.blockCheckBorderClass}`
                           }`}
                         >
-                          {task ? task.title : 'Task removed from Google Tasks'}
-                        </p>
+                          {isCompleted && <Check className="w-3 h-3 stroke-[2.5]" />}
+                        </button>
 
-                        {!isCompact && (
-                          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500 font-mono tabular-nums truncate">
-                            <Clock className="w-3 h-3 shrink-0" />
-                            <span>
-                              {formatMinutesTo12h(block.startMinutes)} –{' '}
-                              {formatMinutesTo12h(
-                                block.startMinutes + block.durationMinutes
+                        <div className="min-w-0">
+                          <p
+                            className={`text-xs sm:text-sm font-semibold leading-snug truncate ${
+                              isCompleted ? 'line-through text-slate-400' : theme.blockTitleClass
+                            }`}
+                          >
+                            {task ? task.title : 'Task removed from Google Tasks'}
+                          </p>
+
+                          {!isCompact && (
+                            <div
+                              className={`mt-0.5 flex items-center gap-1.5 text-[11px] font-mono tabular-nums truncate ${
+                                isCompleted ? 'text-slate-400' : theme.blockMetaClass
+                              }`}
+                            >
+                              <Clock className="w-3 h-3 shrink-0" />
+                              <span>
+                                {formatMinutesTo12h(block.startMinutes)} –{' '}
+                                {formatMinutesTo12h(
+                                  block.startMinutes + block.durationMinutes
+                                )}
+                              </span>
+                              <span aria-hidden="true" className="opacity-50">
+                                ·
+                              </span>
+                              <span>{formatDuration(block.durationMinutes)}</span>
+                              {task && (
+                                <>
+                                  <span aria-hidden="true" className="opacity-50">
+                                    ·
+                                  </span>
+                                  <span className="inline-flex items-center gap-1 font-sans truncate">
+                                    <span
+                                      aria-hidden="true"
+                                      className={`w-1.5 h-1.5 rounded-xs shrink-0 ${
+                                        isCompleted ? 'bg-slate-300' : theme.swatchClass
+                                      }`}
+                                    />
+                                    <span className="truncate">{task.listTitle}</span>
+                                  </span>
+                                </>
                               )}
-                            </span>
-                            <span aria-hidden="true" className="text-slate-300">
-                              ·
-                            </span>
-                            <span>{formatDuration(block.durationMinutes)}</span>
-                            {task && (
-                              <>
-                                <span aria-hidden="true" className="text-slate-300">
-                                  ·
-                                </span>
-                                <span className="font-sans truncate">{task.listTitle}</span>
-                              </>
-                            )}
-                          </div>
-                        )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Quick Block Controls */}
+                      <div
+                        className={`flex items-center gap-0.5 transition-opacity shrink-0 ${
+                          isSelected
+                            ? 'opacity-100'
+                            : 'opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onResizeBlock(
+                              block.id,
+                              Math.max(15, block.durationMinutes - 15)
+                            );
+                          }}
+                          disabled={block.durationMinutes <= 15}
+                          title="Shorten by 15 minutes"
+                          aria-label="Shorten block by 15 minutes"
+                          className={`p-1 rounded text-slate-600 hover:text-slate-900 disabled:opacity-30 ${theme.blockControlHoverClass}`}
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onResizeBlock(
+                              block.id,
+                              Math.min(
+                                END_HOUR * 60 - block.startMinutes,
+                                block.durationMinutes + 15
+                              )
+                            );
+                          }}
+                          disabled={
+                            block.startMinutes + block.durationMinutes >= END_HOUR * 60
+                          }
+                          title="Extend by 15 minutes"
+                          aria-label="Extend block by 15 minutes"
+                          className={`p-1 rounded text-slate-600 hover:text-slate-900 disabled:opacity-30 ${theme.blockControlHoverClass}`}
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveBlock(block.id);
+                          }}
+                          title="Remove from today's schedule"
+                          aria-label="Unschedule block"
+                          className="p-1 rounded text-slate-600 hover:text-red-600 hover:bg-red-50/90"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
                       </div>
                     </div>
 
-                    {/* Quick Block Controls */}
-                    <div className="flex items-center gap-0.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onResizeBlock(
-                            block.id,
-                            Math.max(15, block.durationMinutes - 15)
-                          );
-                        }}
-                        disabled={block.durationMinutes <= 15}
-                        title="Shorten by 15 minutes"
-                        aria-label="Shorten block by 15 minutes"
-                        className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-white/80 disabled:opacity-30"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onResizeBlock(
-                            block.id,
-                            Math.min(
-                              END_HOUR * 60 - block.startMinutes,
-                              block.durationMinutes + 15
-                            )
-                          );
-                        }}
-                        disabled={
-                          block.startMinutes + block.durationMinutes >= END_HOUR * 60
-                        }
-                        title="Extend by 15 minutes"
-                        aria-label="Extend block by 15 minutes"
-                        className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-white/80 disabled:opacity-30"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRemoveBlock(block.id);
-                        }}
-                        title="Remove from today's schedule"
-                        aria-label="Unschedule block"
-                        className="p-1 rounded text-slate-500 hover:text-red-600 hover:bg-white/80"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
+                    {/* Bottom Resize Handle */}
+                    <div
+                      onPointerDown={(e) => handleResizePointerDown(e, block)}
+                      title="Drag to resize duration"
+                      className={`h-1.5 w-full cursor-ns-resize flex items-center justify-center transition-opacity ${
+                        isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      <div
+                        className={`w-8 h-0.5 rounded-full ${
+                          isCompleted ? 'bg-slate-300' : theme.blockResizeHandleClass
+                        }`}
+                      />
                     </div>
                   </div>
 
-                  {/* Bottom Resize Handle */}
-                  <div
-                    onPointerDown={(e) => handleResizePointerDown(e, block)}
-                    title="Drag to resize duration"
-                    className="h-1.5 w-full cursor-ns-resize flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                  >
-                    <div className="w-8 h-0.5 rounded-full bg-blue-300" />
-                  </div>
-                </div>
+                  {/* Quick Duration Presets Bar for Selected Block */}
+                  {isSelected && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        top: `${popoverTopPx}px`,
+                        left: `calc(${leftPercent}% + 6px)`,
+                      }}
+                      className="absolute z-30 flex items-center gap-1 bg-white border border-slate-200 rounded-lg shadow-md px-2 py-1"
+                    >
+                      <span className="text-[10px] font-medium text-slate-400 pr-1 whitespace-nowrap">
+                        Duration
+                      </span>
+                      {DURATION_PRESETS.map((preset) => {
+                        const maxAllowed = END_HOUR * 60 - block.startMinutes;
+                        const active = block.durationMinutes === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={preset > maxAllowed}
+                            onClick={() => onResizeBlock(block.id, preset)}
+                            className={`px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium rounded transition-colors whitespace-nowrap disabled:opacity-35 ${
+                              active
+                                ? 'bg-slate-900 text-white'
+                                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                            }`}
+                          >
+                            {formatDuration(preset)}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={() => onSelectBlock(null)}
+                        aria-label="Close duration presets"
+                        className="ml-0.5 p-0.5 rounded text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                </React.Fragment>
               );
             })}
           </div>

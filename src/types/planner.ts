@@ -61,3 +61,17 @@ export interface DragPayload {
   blockId?: string;
   durationMinutes?: number;
 }
+
+export type TaskSortMode = 'due' | 'order' | 'title';
+
+export interface ScheduleHistoryEntry {
+  label: string;
+  before: Record<string, TimeBlock[]>;
+  after: Record<string, TimeBlock[]>;
+}
+
+export interface ToastNotification {
+  id: number;
+  message: string;
+  canUndo?: boolean;
+}
